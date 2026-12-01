@@ -14,9 +14,9 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import CONF_MONITORED_VARIABLES
+from homeassistant.const import CONF_MONITORED_VARIABLES, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.util import slugify
@@ -57,6 +57,10 @@ async def async_setup_entry(hass, entry, async_add_devices):
         cp_id_settings = list(charger.values())[0]
         cpid = cp_id_settings[CONF_CPID]
 
+        charger_device_id = dr.async_get_device_id_by_identifier(
+            hass, (DOMAIN, cpid), config_entry_id=entry.entry_id
+        )
+
         num_connectors = 1
         for item in entry.data.get(CONF_CPIDS, []):
             for _, cfg in item.items():
@@ -68,6 +72,11 @@ async def async_setup_entry(hass, entry, async_add_devices):
             else:
                 continue
             break
+        # A count the charger reported, kept outside the entry by its OCPP id
+        # (#2268)
+        num_connectors = int(
+            central_system.found_connectors.get(list(charger)[0], num_connectors)
+        )
 
         configured = [
             m.strip()
@@ -157,6 +166,7 @@ async def async_setup_entry(hass, entry, async_add_devices):
                     cpid,
                     _mk_desc(metric, cat_diag=True),
                     connector_id=None,
+                    charger_device_id=charger_device_id,
                 )
             )
 
@@ -177,6 +187,7 @@ async def async_setup_entry(hass, entry, async_add_devices):
                                 ],
                             ),
                             connector_id=conn_id,
+                            charger_device_id=charger_device_id,
                         )
                     )
         else:
@@ -195,6 +206,7 @@ async def async_setup_entry(hass, entry, async_add_devices):
                             ],
                         ),
                         connector_id=None,
+                        charger_device_id=charger_device_id,
                     )
                 )
 
@@ -214,6 +226,7 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
         cpid: str,
         description: OcppSensorDescription,
         connector_id: int | None = None,
+        charger_device_id: str | None = None,
     ):
         """Instantiate instance of a ChargePointMetrics."""
         self.central_system = central_system
@@ -229,11 +242,15 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
         )
         self._attr_name = self.entity_description.name
         if self.connector_id is not None:
-            self._attr_device_info = DeviceInfo(
-                identifiers={(DOMAIN, f"{cpid}-conn{self.connector_id}")},
-                name=f"{cpid} Connector {self.connector_id}",
-                via_device=(DOMAIN, cpid),
-            )
+            device_info: DeviceInfo = {
+                "identifiers": {(DOMAIN, f"{cpid}-conn{self.connector_id}")},
+                "name": f"{cpid} Connector {self.connector_id}",
+            }
+            if charger_device_id is not None:
+                device_info["via_device_id"] = charger_device_id
+            else:
+                device_info["via_device"] = (DOMAIN, cpid)
+            self._attr_device_info = DeviceInfo(**device_info)
         else:
             self._attr_device_info = DeviceInfo(
                 identifiers={(DOMAIN, cpid)},
@@ -347,6 +364,11 @@ class ChargePointMetric(RestoreSensor, SensorEntity):
     @property
     def native_unit_of_measurement(self):
         """Return the native unit of measurement."""
+        # Session duration is calculated in minutes by both protocol handlers.
+        # Keep its unit even before connection or when restoring offline state.
+        if self.metric == HAChargerSession.session_time:
+            return UnitOfTime.MINUTES
+
         value = self.central_system.get_ha_unit(
             self.cpid, self.metric, self.connector_id
         )

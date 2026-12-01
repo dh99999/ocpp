@@ -34,6 +34,7 @@ from .enums import HAChargerServices as csvcs
 from .const import (
     CONF_AUTH_LIST,
     CONF_AUTH_STATUS,
+    CONF_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
     CONF_CPIDS,
     CONF_DEFAULT_AUTH_STATUS,
     CONF_ENABLE_HA_NOTIFICATIONS,
@@ -59,6 +60,7 @@ from .const import (
     CONF_WEBSOCKET_PING_INTERVAL,
     CONF_WEBSOCKET_PING_TIMEOUT,
     CONFIG,
+    DEFAULT_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
     DEFAULT_CPID,
     DEFAULT_ENABLE_HA_NOTIFICATIONS,
     DEFAULT_IDLE_INTERVAL,
@@ -80,6 +82,7 @@ from .const import (
     DEFAULT_WEBSOCKET_PING_INTERVAL,
     DEFAULT_WEBSOCKET_PING_TIMEOUT,
     DOMAIN,
+    FOUND_CONNECTORS,
     PLATFORMS,
 )
 
@@ -302,7 +305,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     dr = device_registry.async_get(hass)
 
     # Create Central System device
-    dr.async_get_or_create(
+    central_device = dr.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, central_sys.id)},
         name=central_sys.id,
@@ -313,13 +316,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     for cp_data in entry.data[CONF_CPIDS]:
         for cp_id, cp_settings in cp_data.items():
             cpid = cp_settings[CONF_CPID]
-            dr.async_get_or_create(
-                config_entry_id=entry.entry_id,
-                identifiers={(DOMAIN, cp_id), (DOMAIN, cpid)},
-                name=cpid,
-                suggested_area="Garage",
-                via_device=(DOMAIN, central_sys.id),
-            )
+            charger_kwargs: dict = {
+                "config_entry_id": entry.entry_id,
+                "identifiers": {(DOMAIN, cp_id), (DOMAIN, cpid)},
+                "name": cpid,
+                "suggested_area": "Garage",
+            }
+            if cp_id != central_sys.id and cpid != central_sys.id:
+                charger_kwargs["via_device_id"] = central_device.id
+            dr.async_get_or_create(**charger_kwargs)
 
     hass.data[DOMAIN][entry.entry_id] = central_sys
 
@@ -447,6 +452,35 @@ async def async_migrate_entry(hass, config_entry: ConfigEntry):
             minor_version=2,
         )
 
+    if config_entry.version == 2 and config_entry.minor_version < 3:
+        data = {**config_entry.data}
+        cpids = list(data.get(CONF_CPIDS, []))
+        for idx, cp_map in enumerate(cpids):
+            if not isinstance(cp_map, dict) or not cp_map:
+                continue
+
+            migrated_cp_map = {}
+            for cp_id, cp_data in cp_map.items():
+                if not isinstance(cp_data, dict):
+                    migrated_cp_map[cp_id] = cp_data
+                    continue
+
+                migrated_cp_data = {**cp_data}
+                migrated_cp_data.setdefault(
+                    CONF_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
+                    DEFAULT_CHARGE_POINT_MAX_PROFILE_ABSOLUTE,
+                )
+                migrated_cp_map[cp_id] = migrated_cp_data
+            cpids[idx] = migrated_cp_map
+
+        data[CONF_CPIDS] = cpids
+        hass.config_entries.async_update_entry(
+            config_entry,
+            data=data,
+            version=2,
+            minor_version=3,
+        )
+
     _LOGGER.info(
         "Migration to configuration version %s.%s successful",
         config_entry.version,
@@ -502,6 +536,78 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unloaded
 
 
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_entry: device_registry.DeviceEntry
+) -> bool:
+    """Handle a request to remove one of this entry's devices.
+
+    Home Assistant only allows removing an entry's devices via UI/API when
+    the integration implements this hook.  A charge point device is matched
+    by its (DOMAIN, cp_id) identifier and dropped from CONF_CPIDS; the entry
+    update listener then reloads the integration, so the device is not
+    re-created on setup.  The central system device and anything else that
+    matches no configured charge point is refused, so it can never be
+    removed by accident.
+    """
+    # The central system device is registered with (DOMAIN, csid).  If a
+    # charge point's cp_id or cpid equals the csid, setup registers both
+    # under that identifier and Home Assistant merges them into a single
+    # device.  Removing it would silently drop the charge point from
+    # CONF_CPIDS, so refuse anything carrying the central system identifier.
+    csid = entry.data.get(CONF_CSID)
+    if csid is not None and (DOMAIN, str(csid)) in device_entry.identifiers:
+        _LOGGER.warning(
+            "Refusing to remove device %s: it is the central system or shares "
+            "its identifier with one",
+            device_entry.name,
+        )
+        return False
+
+    for cp_data in entry.data.get(CONF_CPIDS, []):
+        for cp_id, _settings in cp_data.items():
+            if (DOMAIN, cp_id) not in device_entry.identifiers:
+                continue
+            new_cpids = [
+                {cid: settings for cid, settings in item.items() if cid != cp_id}
+                or None
+                for item in entry.data.get(CONF_CPIDS, [])
+            ]
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_CPIDS: [c for c in new_cpids if c]}
+            )
+            # A charger added later with this OCPP id mustn't inherit its count
+            hass.data.get(DOMAIN, {}).get(FOUND_CONNECTORS, {}).get(
+                entry.entry_id, {}
+            ).pop(cp_id, None)
+            _LOGGER.info("Removed charge point %s from entry %s", cp_id, entry.title)
+            return True
+
+    _LOGGER.warning(
+        "Refusing to remove device %s: matches no configured charge point",
+        device_entry.name,
+    )
+    return False
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget the connector counts kept for a removed entry."""
+    hass.data.get(DOMAIN, {}).get(FOUND_CONNECTORS, {}).pop(entry.entry_id, None)
+
+
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload config entry."""
+    """Reload config entry, unless only a charger's setup saved to it."""
+    central_sys = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    saved = getattr(central_sys, "saved_by_setup", None)
+    if saved is not None:
+        # Used once. Home Assistant starts this listener inside the update, so
+        # this is the call for the setup's own save, and any later call
+        # reloads, including one for a preference change, which leaves the
+        # data as it is.
+        central_sys.saved_by_setup = None
+        if dict(entry.data) == saved:
+            # A charger's setup stored what it found. Reloading would restart
+            # the central system and reconnect every charger on it, and the
+            # sensors follow at the next load anyway. A change made anywhere
+            # else since makes the data differ, so it still reloads.
+            return
     await hass.config_entries.async_reload(entry.entry_id)

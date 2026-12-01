@@ -3,10 +3,12 @@
 import asyncio
 import copy
 from datetime import datetime, timedelta, UTC
+import json
 
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant, ServiceResponse
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import template as template_helper
 from ocpp.v16.enums import Measurand
 
 from custom_components.ocpp.const import CONF_CPIDS, CONF_CPID, DOMAIN
@@ -32,10 +34,14 @@ from custom_components.ocpp.const import (
     DEFAULT_METER_INTERVAL,
     DOMAIN as OCPP_DOMAIN,
     CONF_PORT,
+    EVENT_AUTHORIZATION,
     MEASURANDS,
 )
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+)
 
 import ocpp
 from ocpp.routing import on
@@ -415,6 +421,25 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
     cp_id = cp.id[:-7]
     cpid = cs.charge_points[cp_id].settings.cpid
 
+    # Token types the integration does not look up still fire an event
+    events = async_capture_events(hass, EVENT_AUTHORIZATION)
+    authorize_resp = await cp.call(
+        call.Authorize({"id_token": "EMAID1", "type": IdTokenEnumType.e_maid.value})
+    )
+    assert (
+        authorize_resp.id_token_info["status"]
+        == AuthorizationStatusEnumType.unknown.value
+    )
+    await hass.async_block_till_done()
+    assert [e.data for e in events] == [
+        {
+            "charge_point_id": cp_id,
+            "connector_id": None,
+            "id_tag": "EMAID1",
+            "authorization_status": AuthorizationStatusEnumType.unknown.value,
+        }
+    ]
+
     await set_switch(hass, cpid, "charge_control", True)
     assert len(cp.remote_starts) == 1
     assert cp.remote_starts[0].id_token == {
@@ -687,7 +712,10 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
     assert cs.get_metric(cpid, csess.session_energy) == 0.233
     assert cs.get_metric(cpid, csess.session_time) == 2
 
-    # Now with energy reading in Started transaction event
+    # Now with energy reading in a new transaction. Transaction ids are
+    # unique within a charger generation; replaying the ended id is correctly
+    # rejected by the server's ordering guard.
+    second_tx_id = f"{cp.remote_start_tx_id}-second"
     await cp.call(
         call.TransactionEvent(
             TransactionEventEnumType.started.value,
@@ -695,7 +723,7 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
             TriggerReasonEnumType.cable_plugged_in.value,
             0,
             transaction_info={
-                "transaction_id": cp.remote_start_tx_id,
+                "transaction_id": second_tx_id,
                 "charging_state": ChargingStateEnumType.ev_connected.value,
             },
             meter_value=[
@@ -720,7 +748,7 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
             TriggerReasonEnumType.charging_state_changed.value,
             1,
             transaction_info={
-                "transaction_id": cp.remote_start_tx_id,
+                "transaction_id": second_tx_id,
                 "charging_state": ChargingStateEnumType.charging.value,
             },
             meter_value=[
@@ -744,9 +772,9 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
             TransactionEventEnumType.updated.value,
             tx_start_time.isoformat(),
             TriggerReasonEnumType.charging_state_changed.value,
-            1,
+            2,
             transaction_info={
-                "transaction_id": cp.remote_start_tx_id,
+                "transaction_id": second_tx_id,
                 "charging_state": ChargingStateEnumType.suspended_ev.value,
             },
         )
@@ -760,9 +788,9 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
             TransactionEventEnumType.updated.value,
             tx_start_time.isoformat(),
             TriggerReasonEnumType.charging_state_changed.value,
-            1,
+            3,
             transaction_info={
-                "transaction_id": cp.remote_start_tx_id,
+                "transaction_id": second_tx_id,
                 "charging_state": ChargingStateEnumType.suspended_evse.value,
             },
         )
@@ -777,9 +805,9 @@ async def _test_transaction(hass: HomeAssistant, cs: CentralSystem, cp: ChargePo
             TransactionEventEnumType.ended.value,
             tx_start_time.isoformat(),
             TriggerReasonEnumType.ev_communication_lost.value,
-            2,
+            4,
             transaction_info={
-                "transaction_id": cp.remote_start_tx_id,
+                "transaction_id": second_tx_id,
                 "charging_state": ChargingStateEnumType.idle.value,
                 "stopped_reason": ReasonEnumType.ev_disconnected.value,
             },
@@ -985,8 +1013,61 @@ async def _test_charge_profiles(
         ],
     }
 
-    await set_number(hass, cpid, "maximum_current", 12)
+    transaction_id = "x','id':2,'transactionId':'y"
+
+    def custom_tx_profile(profile_id: int) -> dict:
+        return {
+            "id": profile_id,
+            "stackLevel": 1,
+            "chargingProfilePurpose": "TxProfile",
+            "chargingProfileKind": "Relative",
+            "transactionId": transaction_id,
+            "chargingSchedule": [
+                {
+                    "id": 1,
+                    "chargingRateUnit": "A",
+                    "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 6}],
+                }
+            ],
+        }
+
+    json_profile = custom_tx_profile(3)
+    error = await _set_charge_rate_service(
+        hass,
+        {
+            "devid": cpid,
+            "conn_id": 1,
+            "custom_profile": json.dumps(json_profile),
+        },
+    )
+    assert error is None
     assert len(cp.charge_profiles_set) == 4
+    assert cp.charge_profiles_set[-1].evse_id == 1
+    assert cp.charge_profiles_set[-1].charging_profile["id"] == 3
+    assert (
+        cp.charge_profiles_set[-1].charging_profile["transaction_id"] == transaction_id
+    )
+
+    wrapped_profile = template_helper._parse_result(repr(custom_tx_profile(4)))
+    assert isinstance(wrapped_profile, dict)
+    error = await _set_charge_rate_service(
+        hass,
+        {
+            "devid": cpid,
+            "conn_id": 1,
+            "custom_profile": wrapped_profile,
+        },
+    )
+    assert error is None
+    assert len(cp.charge_profiles_set) == 5
+    assert cp.charge_profiles_set[-1].evse_id == 1
+    assert cp.charge_profiles_set[-1].charging_profile["id"] == 4
+    assert (
+        cp.charge_profiles_set[-1].charging_profile["transaction_id"] == transaction_id
+    )
+
+    await set_number(hass, cpid, "maximum_current", 12)
+    assert len(cp.charge_profiles_set) == 6
     assert cp.charge_profiles_set[-1].evse_id == 0
     assert cp.charge_profiles_set[-1].charging_profile == {
         "id": 1,
@@ -1004,7 +1085,7 @@ async def _test_charge_profiles(
 
     error = await _set_charge_rate_service(hass, {"devid": cpid, "limit_amps": 5})
     assert error is not None
-    assert str(error).startswith("Failed to set variable: Rejected")
+    assert str(error).startswith("Failed to set charging current limit: Rejected")
 
     assert len(cp.charge_profiles_cleared) == 0
     await set_number(hass, cpid, "maximum_current", 32)

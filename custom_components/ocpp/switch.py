@@ -11,7 +11,7 @@ from homeassistant.components.switch import (
     SwitchEntityDescription,
 )
 from homeassistant.core import callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.util import slugify
@@ -44,6 +44,9 @@ class OcppSwitchDescription(SwitchEntityDescription):
     default_state: bool = False
     per_connector: bool = False
     single_connector_status_fallback: bool = False
+    # The switch acts on the connector's transaction, so it is unavailable
+    # while that transaction's state is held as unresolved (see ocppv16).
+    transaction_bound: bool = False
 
 
 SWITCHES: Final[list[OcppSwitchDescription]] = [
@@ -60,6 +63,7 @@ SWITCHES: Final[list[OcppSwitchDescription]] = [
             ChargePointStatus.suspended_ev.value,
         ],
         per_connector=True,
+        transaction_bound=True,
     ),
     OcppSwitchDescription(
         key="availability",
@@ -88,6 +92,7 @@ SWITCHES: Final[list[OcppSwitchDescription]] = [
             ChargePointStatus.suspended_ev.value,
             ChargePointStatus.finishing.value,
             ChargePointStatus.reserved.value,
+            ChargePointStatus.faulted.value,  # a fault is not out of service
         ],
         default_state=True,
         per_connector=True,
@@ -105,6 +110,10 @@ async def async_setup_entry(hass, entry, async_add_devices):
         cp_settings = list(charger.values())[0]
         cpid = cp_settings[CONF_CPID]
 
+        charger_device_id = dr.async_get_device_id_by_identifier(
+            hass, (DOMAIN, cpid), config_entry_id=entry.entry_id
+        )
+
         num_connectors = 1
         for item in entry.data.get(CONF_CPIDS, []):
             for _, cfg in item.items():
@@ -116,6 +125,11 @@ async def async_setup_entry(hass, entry, async_add_devices):
             else:
                 continue
             break
+        # A count the charger reported, kept outside the entry by its OCPP id
+        # (#2268)
+        num_connectors = int(
+            central_system.found_connectors.get(list(charger)[0], num_connectors)
+        )
         flatten_single = num_connectors == 1
 
         if num_connectors > 1:
@@ -141,6 +155,7 @@ async def async_setup_entry(hass, entry, async_add_devices):
                             desc,
                             connector_id=conn_id,
                             flatten_single=flatten_single,
+                            charger_device_id=charger_device_id,
                         )
                     )
             else:
@@ -151,6 +166,7 @@ async def async_setup_entry(hass, entry, async_add_devices):
                         desc,
                         connector_id=None,
                         flatten_single=False,
+                        charger_device_id=charger_device_id,
                     )
                 )
 
@@ -170,6 +186,7 @@ class ChargePointSwitch(SwitchEntity):
         description: OcppSwitchDescription,
         connector_id: int | None = None,
         flatten_single: bool = False,
+        charger_device_id: str | None = None,
     ):
         """Instantiate instance of a ChargePointSwitch."""
         self.cpid = cpid
@@ -185,11 +202,15 @@ class ChargePointSwitch(SwitchEntity):
         self._attr_unique_id = ".".join(parts)
         self._attr_name = self.entity_description.name
         if self.connector_id and not self._flatten_single:
-            self._attr_device_info = DeviceInfo(
-                identifiers={(DOMAIN, f"{cpid}-conn{self.connector_id}")},
-                name=f"{cpid} Connector {self.connector_id}",
-                via_device=(DOMAIN, cpid),
-            )
+            device_info: DeviceInfo = {
+                "identifiers": {(DOMAIN, f"{cpid}-conn{self.connector_id}")},
+                "name": f"{cpid} Connector {self.connector_id}",
+            }
+            if charger_device_id is not None:
+                device_info["via_device_id"] = charger_device_id
+            else:
+                device_info["via_device"] = (DOMAIN, cpid)
+            self._attr_device_info = DeviceInfo(**device_info)
         else:
             self._attr_device_info = DeviceInfo(
                 identifiers={(DOMAIN, cpid)},
@@ -207,6 +228,11 @@ class ChargePointSwitch(SwitchEntity):
         target_conn = (
             self.connector_id if self.entity_description.per_connector else None
         )
+        if (
+            self.entity_description.transaction_bound
+            and self.central_system.is_transaction_indeterminate(self.cpid, target_conn)
+        ):
+            return False
         return bool(self.central_system.get_available(self.cpid, target_conn))
 
     @property
