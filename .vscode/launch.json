@@ -19,15 +19,14 @@
     {
       // Example of attaching to my production server
       "name": "Python: Attach Remote",
-      "type": "debugpy",
+      "type": "python",
       "request": "attach",
       "port": 5678,
       "host": "homeassistant.local",
       "pathMappings": [
         {
           "localRoot": "${workspaceFolder}",
-//          "remoteRoot": "/usr/src/homeassistant"
-          "remoteRoot": "/config"
+          "remoteRoot": "/usr/src/homeassistant"
         }
       ]
     }
